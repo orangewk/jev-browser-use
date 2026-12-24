@@ -131,9 +131,10 @@ covered by `*`. Add more refused addresses with `browser.deniedUrlPrefixes`:
 
 A refused prefix covers that page and everything below it (`/private`, `/private/a`), not a
 longer name (`/privateers`). `http`, `www.`, `mobile.` and percent-encoded spellings of the
-same page get the same answer. Account pages (`/account`, `/settings`, `/billing`, ...) are
-refused only at the start of a path, optionally behind a language, and financial hosts only
-by whole words, so `riverbank.example` and `/news/world/security/` stay open.
+same page get the same answer. The shared floor applies on every port; your own prefixes apply
+only on the port they name. Account pages (`/account`, `/settings`, `/billing`, ...) are
+refused only at the start of a path, optionally behind a language (`/zh-Hant/account`), and
+financial hosts only by whole words, so `riverbank.example` and `/news/world/security/` stay open.
 
 Within `jev_browser_run`, a supplied `{ "op": "navigate", "url": "https://x.com/..." }`
 control can open a URL only when that actor's `allowedOrigins` covers its origin

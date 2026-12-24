@@ -109,8 +109,9 @@ export const DEFAULT_DENIED_URL_PREFIXES = Object.freeze([
 // Whole words of a host name, so "riverbank" or "purchase" is not mistaken for a bank.
 const FINANCIAL_HOST_WORD = /^(?:bank|banking|citibank|jibunbank|sevenbank|resonabank|japanpostbank|sonybank|aeonbank|paypal|venmo|stripe|wallet|payments?|finance|revolut|americanexpress|amex)$/;
 const FINANCIAL_DOMAIN = /(?:^|\.)(?:cash\.app|wise\.com|chase\.com|chase\.co\.uk)$/;
-// Account pages sit at the start of a path, at most behind a language. "/news/security/" is an article.
-const PRIVATE_PATH = /^\/(?:[a-z]{2}(?:[-_][a-z]{2})?\/)?(?:account|settings|billing|payments|wallet|security)(?:\/|$)/i;
+// Account pages sit at the start of a path, at most behind a language (ja, en-US, zh-Hant, zh-Hant-TW, es-419).
+// Only real script and region shapes count: "/news/security/" is an article and "/my-game/settings/" is a game.
+const PRIVATE_PATH = /^\/(?:(?:[a-z]{2}|fil)(?:[-_](?:hans|hant|latn|cyrl))?(?:[-_](?:[a-z]{2}|\d{3}))?\/)?(?:account|settings|billing|payments|wallet|security)(?:[/;]|$)/i;
 
 // One spelling per page: http/https, www/mobile aliases, percent-encoded ASCII and doubled slashes
 // reach the same page, so they get the same answer. A malformed escape stays as written: servers do not decode it either.
@@ -125,12 +126,14 @@ function canonicalUrl(value) {
 }
 
 // A prefix covers its own page and what is below it, never a longer name: "/private" is not "/privateers".
-function underPrefix(target,prefix,ignoreCase) {
-  if (target.site !== prefix.site || target.port !== prefix.port) return false;
-  const fold=value=>ignoreCase ? value.toLowerCase() : value;
+// The shared floor names whole services, so there any port and letter case is the same place. A host's own
+// prefixes keep both exact: one machine can serve a private page and a game on different ports.
+function underPrefix(target,prefix,{shared=false}={}) {
+  if (target.site !== prefix.site || (!shared && target.port !== prefix.port)) return false;
+  const fold=value=>shared ? value.toLowerCase() : value;
   const path=fold(target.path), base=fold(prefix.path).replace(/\/$/,'');
   if (prefix.search) return path.replace(/\/$/,'') === base && target.search.startsWith(prefix.search);
-  return path === base || path.startsWith(`${base}/`);
+  return path === base || path.startsWith(`${base}/`) || (base !== '' && path.startsWith(`${base};`));
 }
 
 export function isDeniedUrl(value,deniedUrlPrefixes=[]) {
@@ -139,8 +142,8 @@ export function isDeniedUrl(value,deniedUrlPrefixes=[]) {
   if (!['http:','https:'].includes(protocol)) return true;
   const target=canonicalUrl(value);
   if (FINANCIAL_DOMAIN.test(target.hostname) || target.hostname.split(/[.-]/).some(word=>FINANCIAL_HOST_WORD.test(word))) return true;
-  if (DEFAULT_DENIED_URL_PREFIXES.some(prefix=>underPrefix(target,canonicalUrl(prefix),true))) return true;
-  if (deniedUrlPrefixes.some(prefix=>underPrefix(target,canonicalUrl(prefix),false))) return true;
+  if (DEFAULT_DENIED_URL_PREFIXES.some(prefix=>underPrefix(target,canonicalUrl(prefix),{shared:true}))) return true;
+  if (deniedUrlPrefixes.some(prefix=>underPrefix(target,canonicalUrl(prefix)))) return true;
   return PRIVATE_PATH.test(target.path);
 }
 
