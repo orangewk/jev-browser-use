@@ -129,6 +129,12 @@ covered by `*`. Add more refused addresses with `browser.deniedUrlPrefixes`:
 { "browser": { "deniedUrlPrefixes": ["https://example.com/private"], "actors": { "shii": { "allowedOrigins": ["*"], "maxSteps": 30 } } } }
 ```
 
+A refused prefix covers that page and everything below it (`/private`, `/private/a`), not a
+longer name (`/privateers`). `http`, `www.`, `mobile.` and percent-encoded spellings of the
+same page get the same answer. Account pages (`/account`, `/settings`, `/billing`, ...) are
+refused only at the start of a path, optionally behind a language, and financial hosts only
+by whole words, so `riverbank.example` and `/news/world/security/` stay open.
+
 Within `jev_browser_run`, a supplied `{ "op": "navigate", "url": "https://x.com/..." }`
 control can open a URL only when that actor's `allowedOrigins` covers its origin
 and the refused list does not. Other URLs are rejected before the browser receives the navigation request.

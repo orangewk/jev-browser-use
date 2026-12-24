@@ -98,30 +98,50 @@ function matchesPattern(name, pattern) {
 }
 
 // Shared floor for every actor: allowedOrigins, including "*", never lifts it (galaxias ADR 0049).
+// Only places whose content is private just by looking. Everything else stays open.
 export const DEFAULT_DENIED_URL_PREFIXES = Object.freeze([
-  'https://mail.google.com/', 'https://mail.yahoo.com/',
-  'https://outlook.live.com/mail/', 'https://outlook.office.com/mail/',
+  'https://mail.google.com/', 'https://gmail.com/', 'https://mail.yahoo.com/',
+  'https://outlook.live.com/mail/', 'https://outlook.office.com/mail/', 'https://outlook.office365.com/mail/',
   'https://drive.google.com/', 'https://docs.google.com/',
   'https://x.com/messages', 'https://twitter.com/messages'
 ]);
 
-function normalizedHttpUrl(url) {
-  const normalized=new URL(url.href);
-  normalized.username='';
-  normalized.password='';
-  normalized.hostname=normalized.hostname.replace(/\.$/,'');
-  normalized.pathname=normalized.pathname.replace(/\/{2,}/g,'/');
-  return normalized.href.toLowerCase();
+// Whole words of a host name, so "riverbank" or "purchase" is not mistaken for a bank.
+const FINANCIAL_HOST_WORD = /^(?:bank|banking|citibank|jibunbank|sevenbank|resonabank|japanpostbank|sonybank|aeonbank|paypal|venmo|stripe|wallet|payments?|finance|revolut|americanexpress|amex)$/;
+const FINANCIAL_DOMAIN = /(?:^|\.)(?:cash\.app|wise\.com|chase\.com|chase\.co\.uk)$/;
+// Account pages sit at the start of a path, at most behind a language. "/news/security/" is an article.
+const PRIVATE_PATH = /^\/(?:[a-z]{2}(?:[-_][a-z]{2})?\/)?(?:account|settings|billing|payments|wallet|security)(?:\/|$)/i;
+
+// One spelling per page: http/https, www/mobile aliases, percent-encoded ASCII and doubled slashes
+// reach the same page, so they get the same answer. A malformed escape stays as written: servers do not decode it either.
+function canonicalUrl(value) {
+  const url=new URL(value);
+  url.pathname=url.pathname.replace(/%([0-7][0-9a-f])/gi,(escape,hex)=>{
+    const char=String.fromCharCode(parseInt(hex,16));
+    return /[!-~]/.test(char) && !'%?#\\'.includes(char) ? char : escape;
+  }).replace(/\/{2,}/g,'/');
+  const port=['80','443'].includes(url.port) ? '' : url.port;
+  return {hostname:url.hostname.replace(/\.$/,''),site:url.hostname.replace(/\.$/,'').replace(/^(?:www|mobile|m)\./,''),port,path:url.pathname,search:url.search};
+}
+
+// A prefix covers its own page and what is below it, never a longer name: "/private" is not "/privateers".
+function underPrefix(target,prefix,ignoreCase) {
+  if (target.site !== prefix.site || target.port !== prefix.port) return false;
+  const fold=value=>ignoreCase ? value.toLowerCase() : value;
+  const path=fold(target.path), base=fold(prefix.path).replace(/\/$/,'');
+  if (prefix.search) return path.replace(/\/$/,'') === base && target.search.startsWith(prefix.search);
+  return path === base || path.startsWith(`${base}/`);
 }
 
 export function isDeniedUrl(value,deniedUrlPrefixes=[]) {
-  let url;
-  try { url=new URL(value); } catch { return true; }
-  if (!['http:','https:'].includes(url.protocol)) return true;
-  const normalized=normalizedHttpUrl(url);
-  if (/(?:bank|paypal|venmo|cash\.app|stripe|wallet|payment|finance|wise\.com|revolut|chase|americanexpress|amex)/i.test(url.hostname.replace(/\.$/,''))) return true;
-  if ([...DEFAULT_DENIED_URL_PREFIXES,...deniedUrlPrefixes].some(prefix=>normalized.startsWith(normalizedHttpUrl(new URL(prefix))))) return true;
-  return /\/(?:account|settings|billing|payments|wallet|security)(?:\/|$)/i.test(url.pathname);
+  let protocol;
+  try { ({protocol}=new URL(value)); } catch { return true; }
+  if (!['http:','https:'].includes(protocol)) return true;
+  const target=canonicalUrl(value);
+  if (FINANCIAL_DOMAIN.test(target.hostname) || target.hostname.split(/[.-]/).some(word=>FINANCIAL_HOST_WORD.test(word))) return true;
+  if (DEFAULT_DENIED_URL_PREFIXES.some(prefix=>underPrefix(target,canonicalUrl(prefix),true))) return true;
+  if (deniedUrlPrefixes.some(prefix=>underPrefix(target,canonicalUrl(prefix),false))) return true;
+  return PRIVATE_PATH.test(target.path);
 }
 
 function isAllowedOrigin(value,allowedOrigins) {
