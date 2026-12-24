@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { createActorSession, createSession, availableActions, discoverActions, resolveBrowserPolicy, run } from '../skills/jev-browser-use/bridge.mjs';
+import { createActorSession, createSession, availableActions, discoverActions, resolveBrowserPolicy, run, urlRefusal } from '../skills/jev-browser-use/bridge.mjs';
 import { createClaudeCodeSession } from '../skills/jev-browser-use/claude-adapter.mjs';
 import { BrowserMcpClient, browserBridgeArgs, handleJevTool } from '../skills/jev-browser-use/claude-mcp-server.mjs';
 import { chromeCandidates, profileDirectory } from '../skills/jev-browser-use/start-windows-profile.mjs';
@@ -195,7 +195,7 @@ async function testActorBrowserPolicy() {
     codex:{allowedOrigins:['https://x.com','https://example.com'],maxSteps:30},
     shii:{allowedOrigins:['https://x.com'],maxSteps:2}
   }}};
-  assert.deepEqual(resolveBrowserPolicy(config,'shii'),{allowedOrigins:['https://x.com'],maxSteps:2});
+  assert.deepEqual(resolveBrowserPolicy(config,'shii'),{allowedOrigins:['https://x.com'],deniedUrlPrefixes:[],maxSteps:2});
   assert.throws(()=>resolveBrowserPolicy(config,'unknown'),/not authorized/);
   const direct=createActorSession(transport(),config,'shii');
   await assert.rejects(()=>direct.run({goal:'read',policy:{click:true},allowedOrigins:['https://example.com']}),/origin is not authorized/);
@@ -224,6 +224,39 @@ async function testActorBrowserPolicy() {
     const out=await handleJevTool('jev_browser_run',{tab_id:'9',goal:'read',max_steps:1},callTool,config,{JEV_BROWSER_ACTOR:'shii'});
     assert.equal(out.status,'needs_verification');
   } finally { globalThis.fetch=oldFetch; if(old===undefined)delete process.env.TYPESAFE_API_KEY;else process.env.TYPESAFE_API_KEY=old; }
+}
+
+async function testDenylistOriginPolicy() {
+  const config={browser:{actors:{shii:{allowedOrigins:['*'],maxSteps:2},listed:{allowedOrigins:['https://x.com','https://mail.google.com'],maxSteps:2}},deniedUrlPrefixes:['https://blocked.example/private']}};
+  const policy=resolveBrowserPolicy(config,'shii');
+  for (const url of ['https://game.example/play','http://127.0.0.1:5189/','https://x.com/home']) assert.equal(urlRefusal(url,policy),null,url);
+  for (const url of ['https://mail.google.com/mail/u/0','https://MAIL.google.com:443/','https://user@mail.google.com/','https://x.com/messages/1','https://mybank.example/','https://shop.example/account/','https://blocked.example/private/a','https://blocked.example//private']) assert.equal(urlRefusal(url,policy),'denied',url);
+  for (const url of ['file:///etc/passwd','about:blank','not a url']) assert.equal(urlRefusal(url,policy),'not_listed',url);
+  // Listing an origin neither opens others nor lifts the shared floor.
+  const listed=resolveBrowserPolicy(config,'listed');
+  assert.equal(urlRefusal('https://game.example/',listed),'not_listed');
+  assert.equal(urlRefusal('https://mail.google.com/',listed),'denied');
+  for (const bad of [['mail.google.com'],['https://'],[1],'https://a.example/']) assert.throws(()=>resolveBrowserPolicy({browser:{...config.browser,deniedUrlPrefixes:bad}},'shii'),/denied URLs/);
+
+  const calls=[]; let current='https://game.example/play';
+  const callTool=async(name,args)=>{
+    calls.push([name,args]);
+    if(name==='codex_user_tabs') return {content:[{type:'text',text:JSON.stringify([{id:'1',url:'https://game.example/play'},{id:'2',url:'https://mail.google.com/'},{id:'3',url:'chrome://settings'}])}]};
+    if(name==='codex_get_url') return {content:[{type:'text',text:current}]};
+    return {content:[{type:'text',text:'ok'}]};
+  };
+  const env={JEV_BROWSER_ACTOR:'shii'};
+  assert.deepEqual((await handleJevTool('jev_user_tabs',{},callTool,config,env)).map(tab=>tab.id),['1']);
+  await handleJevTool('jev_claim_tab',{tab_id:'1'},callTool,config,env);
+  current='https://mail.google.com/mail/u/0';
+  await assert.rejects(()=>handleJevTool('jev_claim_tab',{tab_id:'2'},callTool,config,env),/not authorized/);
+  const before=calls.length;
+  await assert.rejects(()=>handleJevTool('jev_browser_run',{tab_id:'1',goal:'go',controls:[{op:'navigate',url:'https://mail.google.com/'}]},callTool,config,env),/denied by host/);
+  assert.equal(calls.length,before,'a denied navigation never reaches the browser');
+  for (const where of ['https://mail.google.com/mail','https://shop.example/billing']) await assert.rejects(()=>run(transport([state(where)]),{goal:'read',policy:{click:true},provider:'typesafe',...policy}),/denied URL/);
+
+  const launchEnv={...env,XI_ID_BROWSER_CHROME:'chrome.exe',XI_ID_BROWSER_PROFILE:'P'};
+  await assert.rejects(()=>handleJevTool('jev_browser_open',{},callTool,config,launchEnv),/url must be/,'"*" alone has no home page to guess');
 }
 
 async function testDynamicPageScroll() {
@@ -275,6 +308,6 @@ async function testClaudePipeRecovery() {
   assert.deepEqual(browserBridgeArgs('bridge.exe',()=>({status:0,stdout:'not json'})),['--mode','mcp','--profile','basic']);
 }
 
-for (const [name, fn] of [['shared loop',testSharedLoop],['stale state',testStaleState],['dynamic page scroll',testDynamicPageScroll],['page scroll contract',testPageScrollContract],['large snapshot',testLargeSnapshotCompaction],['bounds',testBounds],['credentials',testCredentials],['claude boundary',testClaudeBoundary],['navigation control',testNavigationControl],['localized consequential discovery',testLocalizedConsequentialDiscovery],['authentication and messaging controls',testAuthenticationAndMessagingControls],['claude request timeout',testClaudeRequestTimeout],['host browser policy',testHostBrowserPolicy],['actor browser policy',testActorBrowserPolicy],['claude finalizes run',testClaudeFinalizesRun],['windows profile paths',testWindowsProfilePaths],['claude pipe recovery',testClaudePipeRecovery]]) {
+for (const [name, fn] of [['denylist origin policy',testDenylistOriginPolicy],['shared loop',testSharedLoop],['stale state',testStaleState],['dynamic page scroll',testDynamicPageScroll],['page scroll contract',testPageScrollContract],['large snapshot',testLargeSnapshotCompaction],['bounds',testBounds],['credentials',testCredentials],['claude boundary',testClaudeBoundary],['navigation control',testNavigationControl],['localized consequential discovery',testLocalizedConsequentialDiscovery],['authentication and messaging controls',testAuthenticationAndMessagingControls],['claude request timeout',testClaudeRequestTimeout],['host browser policy',testHostBrowserPolicy],['actor browser policy',testActorBrowserPolicy],['claude finalizes run',testClaudeFinalizesRun],['windows profile paths',testWindowsProfilePaths],['claude pipe recovery',testClaudePipeRecovery]]) {
   await fn(); console.log(`PASS ${name}`);
 }

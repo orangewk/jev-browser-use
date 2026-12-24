@@ -1,13 +1,12 @@
-import { createSession } from './bridge.mjs';
+import { createSession, isAuthorizedUrl } from './bridge.mjs';
 
 // This page belongs to a separate browser process. Mouse/keyboard are browser
 // protocol events, never OS input, clipboard, or the user's desktop connection.
-export async function createPlaywrightTab(page, { allowedOrigins } = {}) {
+export async function createPlaywrightTab(page, { allowedOrigins, deniedUrlPrefixes = [] } = {}) {
   if (!Array.isArray(allowedOrigins) || !allowedOrigins.length) throw new Error('Explicit browser origins are required');
   const assertUrl = value => {
-    const url = new URL(value);
-    if (!['http:','https:'].includes(url.protocol) || !allowedOrigins.includes(url.origin)) throw new Error('Browser origin is not authorized');
-    return url.href;
+    if (!isAuthorizedUrl(value,{allowedOrigins,deniedUrlPrefixes})) throw new Error('Browser origin is not authorized');
+    return new URL(value).href;
   };
   const cdp = await page.context().newCDPSession(page);
   let nodes = [], observedUrl = null;
