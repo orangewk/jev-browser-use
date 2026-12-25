@@ -6,11 +6,11 @@ async function readOneDocument(cdp,assertUrl,read) {
   const current=async()=>{const {frame}=(await cdp.send('Page.getFrameTree')).frameTree;return {id:frame.loaderId,url:frame.url+(frame.urlFragment ?? '')};};
   for(let attempt=0;attempt<3;attempt++) {
     const before=await current();
-    assertUrl(before.url);
+    await assertUrl(before.url);
     let value,failure;
     try { value=await read(); } catch(error) { failure=error; }
     const after=await current();
-    if(before.id===after.id) { assertUrl(after.url); if(failure) throw failure; return {url:after.url,value}; }
+    if(before.id===after.id) { await assertUrl(after.url); if(failure) throw failure; return {url:after.url,value}; }
   }
   throw new Error('Browser page kept changing; observe again');
 }
