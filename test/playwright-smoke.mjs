@@ -38,6 +38,24 @@ try {
   await openTab.navigate(`${origin}/anywhere`);assert.ok((await openTab.getAXState()).includes('/anywhere'));
   for(const url of [`${origin}/denied`,'https://mail.google.com/']) await assert.rejects(()=>openTab.navigate(url),/not authorized/);
   await openTab.close();
+  // A page that moves while it is being read never lends its text to another URL.
+  const reader=await createPlaywrightXBrowser(page,{identity:'reader'});
+  const mayRead=url=>{if(url.includes('/denied')) throw new Error('refused');};
+  const text=()=>page.evaluate(()=>location.pathname);
+  await page.goto(`${origin}/start`);
+  await assert.rejects(()=>reader.observe(mayRead,async()=>{await page.goto(`${origin}/denied`);return text();}),/refused/);
+  await page.goto(`${origin}/start`);
+  let reads=0;
+  const back=await reader.observe(mayRead,async()=>{
+    if(reads++) return text();
+    await page.goto(`${origin}/denied`);const seen=await text();await page.goto(`${origin}/start`);return seen;
+  });
+  assert.deepEqual([back.value,reads],['/start',2],'away and back is noticed and read again');
+  await assert.rejects(()=>reader.observe(mayRead,async()=>{await page.evaluate(()=>history.pushState(null,'','/denied'));return text();}),/refused/);
+  await page.goto(`${origin}/start`);
+  const moved=await reader.observe(mayRead,async()=>{await page.evaluate(()=>history.pushState(null,'','/start#level-2'));return text();});
+  assert.ok(moved.url.endsWith('/start#level-2'),'a game that rewrites its own address stays readable');
+  await reader.close();
   await context.addCookies([{name:'synthetic',value:'test-session',url:origin,expires:Math.floor(Date.now()/1000)+3600}]);
   await tab.close();await context.close();context=null;
   context=await chromium.launchPersistentContext(join(root,'profile'),{headless:true,channel:'chromium',chromiumSandbox:true,env:{...process.env,DISPLAY:'',WAYLAND_DISPLAY:''}});

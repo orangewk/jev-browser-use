@@ -1,5 +1,20 @@
 import { createSession, isAuthorizedUrl } from './bridge.mjs';
 
+// What is read must come from a page that may be read. The loader id names the document, so a page that moves away
+// and back is noticed too, and is read again. A document that only rewrites its own URL is judged by where it ended.
+async function readOneDocument(cdp,assertUrl,read) {
+  const current=async()=>{const {frame}=(await cdp.send('Page.getFrameTree')).frameTree;return {id:frame.loaderId,url:frame.url+(frame.urlFragment ?? '')};};
+  for(let attempt=0;attempt<3;attempt++) {
+    const before=await current();
+    assertUrl(before.url);
+    let value,failure;
+    try { value=await read(); } catch(error) { failure=error; }
+    const after=await current();
+    if(before.id===after.id) { assertUrl(after.url); if(failure) throw failure; return {url:after.url,value}; }
+  }
+  throw new Error('Browser page kept changing; observe again');
+}
+
 // This page belongs to a separate browser process. Mouse/keyboard are browser
 // protocol events, never OS input, clipboard, or the user's desktop connection.
 export async function createPlaywrightTab(page, { allowedOrigins, deniedUrlPrefixes = [] } = {}) {
@@ -19,10 +34,9 @@ export async function createPlaywrightTab(page, { allowedOrigins, deniedUrlPrefi
   };
   return Object.freeze({
     async getAXState() {
-      assertUrl(page.url());
-      const state = await cdp.send('Accessibility.getFullAXTree');
+      const {url,value:state}=await readOneDocument(cdp,assertUrl,()=>cdp.send('Accessibility.getFullAXTree'));
       nodes=state.nodes.filter(n=>!n.ignored && typeof n.role?.value==='string' && typeof n.name?.value==='string' && Number.isInteger(n.backendDOMNodeId));
-      observedUrl=page.url();
+      observedUrl=url;
       return `Browser tab: isolated Chromium URL: "${observedUrl}".\n`+nodes.map((n,i)=>`${i} ${n.role.value} Description: ${n.name.value}`).join('\n');
     },
     async click(index) {
@@ -43,7 +57,7 @@ export async function createPlaywrightTab(page, { allowedOrigins, deniedUrlPrefi
     },
     async navigate(url) { await page.goto(assertUrl(url),{waitUntil:'domcontentloaded'}); invalidate(); },
     async reload() { assertUrl(page.url()); await page.reload({waitUntil:'domcontentloaded'}); invalidate(); },
-    async getScreenshot() { assertUrl(page.url()); return page.screenshot({type:'png'}); },
+    async getScreenshot() { return (await readOneDocument(cdp,assertUrl,()=>page.screenshot({type:'png'}))).value; },
     async close() { invalidate(); await cdp.detach(); },
   });
 }
@@ -65,6 +79,8 @@ export async function createPlaywrightXBrowser(page,{identity,mapFile=path=>path
   return {
     info:async()=>({instance:identity}), url:async()=>page.url(),
     evaluate:({expression})=>page.evaluate(expression),
+    // Reads (snapshot, screenshot, title) that all come from one document. assertUrl throws for a page that may not be read.
+    observe:(assertUrl,read)=>readOneDocument(cdp,assertUrl,read),
     async snapshot(){
       const raw=await cdp.send('Accessibility.getFullAXTree');
       const lines=raw.nodes.filter(n=>!n.ignored && n.name?.value).map(n=>`${n.role?.value}: ${n.name.value}`);

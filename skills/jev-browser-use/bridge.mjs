@@ -103,15 +103,17 @@ export const DEFAULT_DENIED_URL_PREFIXES = Object.freeze([
   'https://mail.google.com/', 'https://gmail.com/', 'https://mail.yahoo.com/',
   'https://outlook.live.com/mail/', 'https://outlook.office.com/mail/', 'https://outlook.office365.com/mail/',
   'https://drive.google.com/', 'https://docs.google.com/',
-  'https://x.com/messages', 'https://twitter.com/messages'
+  'https://x.com/messages', 'https://twitter.com/messages', 'https://x.com/i/chat', 'https://twitter.com/i/chat',
+  'https://myaccount.google.com/security', 'https://account.microsoft.com/security'
 ]);
 
 // Whole words of a host name, so "riverbank" or "purchase" is not mistaken for a bank.
-const FINANCIAL_HOST_WORD = /^(?:bank|banking|citibank|jibunbank|sevenbank|resonabank|japanpostbank|sonybank|aeonbank|paypal|venmo|stripe|wallet|payments?|finance|revolut|americanexpress|amex)$/;
+// "finance" is mostly news and prices, and "/security" is mostly a company's public page, so neither is a rule by itself.
+const FINANCIAL_HOST_WORD = /^(?:bank|banking|citibank|jibunbank|sevenbank|resonabank|japanpostbank|sonybank|aeonbank|paypal|venmo|stripe|wallet|payments?|revolut|americanexpress|amex)$/;
 const FINANCIAL_DOMAIN = /(?:^|\.)(?:cash\.app|wise\.com|chase\.com|chase\.co\.uk)$/;
 // Account pages sit at the start of a path, at most behind a language (ja, en-US, zh-Hant, zh-Hant-TW, es-419).
 // Only real script and region shapes count: "/news/security/" is an article and "/my-game/settings/" is a game.
-const PRIVATE_PATH = /^\/(?:(?:[a-z]{2}|fil)(?:[-_](?:hans|hant|latn|cyrl))?(?:[-_](?:[a-z]{2}|\d{3}))?\/)?(?:account|settings|billing|payments|wallet|security)(?:[/;]|$)/i;
+const PRIVATE_PATH = /^\/(?:(?:[a-z]{2}|fil)(?:[-_](?:hans|hant|latn|cyrl))?(?:[-_](?:[a-z]{2}|\d{3}))?\/)?(?:account|settings|billing|payments|wallet)(?:[/;]|$)/i;
 
 // One spelling per page: http/https, www/mobile aliases, percent-encoded ASCII and doubled slashes
 // reach the same page, so they get the same answer. A malformed escape stays as written: servers do not decode it either.
@@ -121,8 +123,7 @@ function canonicalUrl(value) {
     const char=String.fromCharCode(parseInt(hex,16));
     return /[!-~]/.test(char) && !'%?#\\'.includes(char) ? char : escape;
   }).replace(/\/{2,}/g,'/');
-  const port=['80','443'].includes(url.port) ? '' : url.port;
-  return {hostname:url.hostname.replace(/\.$/,''),site:url.hostname.replace(/\.$/,'').replace(/^(?:www|mobile|m)\./,''),port,path:url.pathname,search:url.search};
+  return {hostname:url.hostname.replace(/\.$/,''),site:url.hostname.replace(/\.$/,'').replace(/^(?:www|mobile|m)\./,''),port:url.port,path:url.pathname,search:url.search};
 }
 
 // A prefix covers its own page and what is below it, never a longer name: "/private" is not "/privateers".
@@ -136,6 +137,13 @@ function underPrefix(target,prefix,{shared=false}={}) {
   return path === base || path.startsWith(`${base}/`) || (base !== '' && path.startsWith(`${base};`));
 }
 
+// Only the prefixes a host configured, without the shared floor. For a caller that opens one page of the floor
+// (a resident editing its own profile) and must still respect what its host closed on purpose.
+export function isConfiguredDenied(value,deniedUrlPrefixes=[]) {
+  const target=canonicalUrl(value);
+  return deniedUrlPrefixes.some(prefix=>underPrefix(target,canonicalUrl(prefix)));
+}
+
 export function isDeniedUrl(value,deniedUrlPrefixes=[]) {
   let protocol;
   try { ({protocol}=new URL(value)); } catch { return true; }
@@ -143,7 +151,7 @@ export function isDeniedUrl(value,deniedUrlPrefixes=[]) {
   const target=canonicalUrl(value);
   if (FINANCIAL_DOMAIN.test(target.hostname) || target.hostname.split(/[.-]/).some(word=>FINANCIAL_HOST_WORD.test(word))) return true;
   if (DEFAULT_DENIED_URL_PREFIXES.some(prefix=>underPrefix(target,canonicalUrl(prefix),{shared:true}))) return true;
-  if (deniedUrlPrefixes.some(prefix=>underPrefix(target,canonicalUrl(prefix)))) return true;
+  if (isConfiguredDenied(value,deniedUrlPrefixes)) return true;
   return PRIVATE_PATH.test(target.path);
 }
 
