@@ -1,16 +1,28 @@
 import { createSession, isAuthorizedUrl } from './bridge.mjs';
 
 // What is read must come from a page that may be read. The loader id names the document, so a page that moves away
-// and back is noticed too, and is read again. A document that only rewrites its own URL is judged by where it ended.
+// and back is noticed too, and is read again. A document that only rewrites its own URL is judged by every URL it
+// showed while being read: open places pass, and a refused one in between throws the reading away.
 async function readOneDocument(cdp,assertUrl,read) {
-  const current=async()=>{const {frame}=(await cdp.send('Page.getFrameTree')).frameTree;return {id:frame.loaderId,url:frame.url+(frame.urlFragment ?? '')};};
+  await cdp.send('Page.enable');
+  const current=async()=>{const {frame}=(await cdp.send('Page.getFrameTree')).frameTree;return {frame:frame.id,id:frame.loaderId,url:frame.url+(frame.urlFragment ?? '')};};
   for(let attempt=0;attempt<3;attempt++) {
-    const before=await current();
-    await assertUrl(before.url);
-    let value,failure;
-    try { value=await read(); } catch(error) { failure=error; }
-    const after=await current();
-    if(before.id===after.id) { await assertUrl(after.url); if(failure) throw failure; return {url:after.url,value}; }
+    const passed=[], within=event=>passed.push(event);
+    cdp.on('Page.navigatedWithinDocument',within);
+    try {
+      const before=await current();
+      await assertUrl(before.url);
+      let value,failure;
+      try { value=await read(); } catch(error) { failure=error; }
+      const after=await current();
+      if(before.id!==after.id) continue;
+      await assertUrl(after.url);
+      let refused=false;
+      for(const {frameId,url} of passed) if(frameId===before.frame) try { await assertUrl(url); } catch { refused=true; }
+      if(refused) continue;
+      if(failure) throw failure;
+      return {url:after.url,value};
+    } finally { cdp.off('Page.navigatedWithinDocument',within); }
   }
   throw new Error('Browser page kept changing; observe again');
 }

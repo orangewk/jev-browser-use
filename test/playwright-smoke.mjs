@@ -55,6 +55,19 @@ try {
   await page.goto(`${origin}/start`);
   const moved=await reader.observe(mayRead,async()=>{await page.evaluate(()=>history.pushState(null,'','/start#level-2'));return text();});
   assert.ok(moved.url.endsWith('/start#level-2'),'a game that rewrites its own address stays readable');
+  // One document that shows a refused place for a moment and returns: that reading is thrown away.
+  await page.goto(`${origin}/start`);
+  let turns=0;
+  const show=path=>page.evaluate(to=>history.pushState(null,'',to),path);
+  const returned=await reader.observe(mayRead,async()=>{
+    if(turns++) return text();
+    await show('/denied');const seen=await text();await show('/start');return seen;
+  });
+  assert.deepEqual([returned.value,turns],['/start',2],'open, refused, open inside one document is read again');
+  turns=0;
+  const strolled=await reader.observe(mayRead,async()=>{turns++;await show('/next');await show('/start');return text();});
+  assert.deepEqual([strolled.value,turns],['/start',1],'moving between open places is not a reason to stop');
+  await assert.rejects(()=>reader.observe(mayRead,async()=>{await show('/denied');await show('/start');return text();}),/kept changing/);
   await reader.close();
   await context.addCookies([{name:'synthetic',value:'test-session',url:origin,expires:Math.floor(Date.now()/1000)+3600}]);
   await tab.close();await context.close();context=null;

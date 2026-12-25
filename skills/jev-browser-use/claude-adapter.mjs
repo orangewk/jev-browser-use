@@ -37,7 +37,9 @@ export function createClaudeCodeTab({tabId,callTool}) {
   return Object.freeze({
     async getAXState() {
       // The transport has no call that returns both, so a page that moves in between is read again.
-      // Otherwise one page's text could be judged by another page's URL.
+      // Otherwise one page's text could be judged by another page's URL. Limit: the transport names no document,
+      // so a page that leaves and returns to the same URL within one reading is not noticed here. The dedicated
+      // browser (playwright-adapter.mjs) does notice it.
       let url, raw;
       for (let attempt=0;;attempt++) {
         url = (await call('codex_get_url')).trim();
