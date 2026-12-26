@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { createClaudeCodeSession } from './claude-adapter.mjs';
-import { assertNavigationOrigins, loadConfig, resolveBrowserPolicy } from './bridge.mjs';
+import { assertNavigationOrigins, isAuthorizedUrl, loadConfig, resolveBrowserPolicy } from './bridge.mjs';
 import { handleXPublicTool, X_TOOL_NAMES, X_TOOL_DEFINITIONS } from './x-public.mjs';
 
 const SAFE_COMMAND = /^[\w .:\\/@-]+(?:\.cmd|\.exe)?$/i;
@@ -142,13 +142,15 @@ export class BrowserMcpClient {
   }
 }
 
-function resolveLaunchUrl(value,allowedOrigins) {
-  const url=value === undefined || value === null || value === '' ? `${allowedOrigins[0]}/` : value;
+function resolveLaunchUrl(value,policy) {
+  const {allowedOrigins}=policy;
+  const home=allowedOrigins.find(origin=>origin !== '*');
+  const url=value === undefined || value === null || value === '' ? (home ? `${home}/` : undefined) : value;
   if (typeof url !== 'string') throw new Error('url must be a string');
   let parsed;
   try { parsed=new URL(url); } catch { throw new Error('url must be an absolute http(s) URL'); }
   if (!['http:','https:'].includes(parsed.protocol)) throw new Error('url must be an absolute http(s) URL');
-  if (!allowedOrigins.includes(parsed.origin)) throw new Error(JSON.stringify({status:'origin_not_allowed',origin:parsed.origin,allowedOrigins}));
+  if (!isAuthorizedUrl(parsed.href,policy)) throw new Error(JSON.stringify({status:'origin_not_allowed',origin:parsed.origin,allowedOrigins}));
   return parsed.href;
 }
 
@@ -157,7 +159,7 @@ export async function launchBrowser(args,{config,env=process.env,spawnProcess=sp
   const profile=env[BROWSER_PROFILE_ENV];
   if (!chrome || !profile) throw new Error(`Browser launcher needs both ${BROWSER_CHROME_ENV} and ${BROWSER_PROFILE_ENV}`);
   const {policy}=enforceActor(config,env);
-  const url=resolveLaunchUrl(args?.url,policy.allowedOrigins);
+  const url=resolveLaunchUrl(args?.url,policy);
   const child=spawnProcess(chrome,[`--profile-directory=${profile}`,'--no-default-browser-check',url],{detached:true,stdio:'ignore'});
   await new Promise((resolve,reject) => {
     const onError=error => { child.removeListener('spawn',onSpawn); reject(error); };
@@ -181,7 +183,7 @@ function enforceActor(config,env) {
 
 function enforceOrigins(requested,policy) {
   if (requested === undefined) return policy.allowedOrigins;
-  if (!Array.isArray(requested) || !requested.length || requested.some(origin=>typeof origin !== 'string' || !policy.allowedOrigins.includes(origin))) throw new Error('Browser origin is not authorized by host');
+  if (!Array.isArray(requested) || !requested.length || requested.some(origin=>typeof origin !== 'string' || (!policy.allowedOrigins.includes('*') && !policy.allowedOrigins.includes(origin)))) throw new Error('Browser origin is not authorized by host');
   return requested;
 }
 
@@ -196,20 +198,17 @@ function toolText(result, operation='operation') {
   return value;
 }
 
-function originFromUrlText(value) {
+function urlFromUrlText(value) {
   const match=value.match(/https?:\/\/[^\s"']+/);
   if (!match) throw new Error('Browser transport returned no URL');
-  return new URL(match[0]).origin;
+  return new URL(match[0]).href;
 }
 
 function filterUserTabs(result,policy) {
   let tabs;
   try { tabs=JSON.parse(toolText(result)); } catch { throw new Error('Browser transport returned invalid tab list'); }
   if (!Array.isArray(tabs)) throw new Error('Browser transport returned invalid tab list');
-  return tabs.filter(tab=>{
-    try { return typeof tab?.url === 'string' && policy.allowedOrigins.includes(new URL(tab.url).origin); }
-    catch { return false; }
-  });
+  return tabs.filter(tab=>typeof tab?.url === 'string' && isAuthorizedUrl(tab.url,policy));
 }
 
 export function browserRunOptions(args,config,env=process.env) {
@@ -225,12 +224,12 @@ export function browserRunOptions(args,config,env=process.env) {
       [control.name,...(control.aliases ?? [])].some(label=>CONSEQUENTIAL.test(label ?? ''))
     )) ||
     (control.op === 'press' && !WRAPPER_KEYS.has(control.key)))) throw new Error('Unsafe Claude browser control');
-  assertNavigationOrigins(controls,allowedOrigins);
+  assertNavigationOrigins(controls,allowedOrigins,actorPolicy.deniedUrlPrefixes);
   const requestedPolicy=args.policy ?? {click:true,scrollDirections:['down','up']};
   const policy={...requestedPolicy,keys:(requestedPolicy.keys ?? []).filter(key=>WRAPPER_KEYS.has(key)),requireCodexNames:[...(requestedPolicy.requireCodexNames ?? []),CONSEQUENTIAL]};
   const maxSteps=args.max_steps ?? actorPolicy.maxSteps ?? 10;
   if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > (actorPolicy.maxSteps ?? 30)) throw new Error('Browser max_steps is not authorized by host');
-  return {actor,goal,controls,policy,defaults:{...config,allowedOrigins,maxSteps,minConfidence:args.min_confidence ?? 0.55}};
+  return {actor,goal,controls,policy,defaults:{...config,allowedOrigins,deniedUrlPrefixes:actorPolicy.deniedUrlPrefixes,maxSteps,minConfidence:args.min_confidence ?? 0.55}};
 }
 
 export async function handleJevTool(name,args,callTool,config=undefined,env=process.env,{spawnProcess=spawn}={}) {
@@ -249,8 +248,8 @@ export async function handleJevTool(name,args,callTool,config=undefined,env=proc
     const claimed=await callTool('codex_claim_tab',{tab_id:tabId,...(dedicated ? {expected_title:args.expected_title,expected_url:args.expected_url} : {})});
     toolText(claimed,'tab claim');
     try {
-      const actual=originFromUrlText(toolText(await callTool('codex_get_url',{tab_id:tabId})));
-      if (!actorPolicy.allowedOrigins.includes(actual)) throw new Error('Claimed tab origin is not authorized by host');
+      const actual=urlFromUrlText(toolText(await callTool('codex_get_url',{tab_id:tabId})));
+      if (!isAuthorizedUrl(actual,actorPolicy)) throw new Error('Claimed tab origin is not authorized by host');
       return claimed;
     } catch (error) {
       try { await callTool('codex_finalize',{}); } catch {}

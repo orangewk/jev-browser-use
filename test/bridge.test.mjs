@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { createActorSession, createSession, availableActions, discoverActions, resolveBrowserPolicy, run } from '../skills/jev-browser-use/bridge.mjs';
-import { createClaudeCodeSession } from '../skills/jev-browser-use/claude-adapter.mjs';
+import { createActorSession, createSession, availableActions, discoverActions, isConfiguredDenied, resolveBrowserPolicy, run, urlRefusal } from '../skills/jev-browser-use/bridge.mjs';
+import { createClaudeCodeSession, createClaudeCodeTab } from '../skills/jev-browser-use/claude-adapter.mjs';
 import { BrowserMcpClient, browserBridgeArgs, handleJevTool } from '../skills/jev-browser-use/claude-mcp-server.mjs';
 import { chromeCandidates, profileDirectory } from '../skills/jev-browser-use/start-windows-profile.mjs';
 
@@ -195,7 +195,7 @@ async function testActorBrowserPolicy() {
     codex:{allowedOrigins:['https://x.com','https://example.com'],maxSteps:30},
     shii:{allowedOrigins:['https://x.com'],maxSteps:2}
   }}};
-  assert.deepEqual(resolveBrowserPolicy(config,'shii'),{allowedOrigins:['https://x.com'],maxSteps:2});
+  assert.deepEqual(resolveBrowserPolicy(config,'shii'),{allowedOrigins:['https://x.com'],deniedUrlPrefixes:[],maxSteps:2});
   assert.throws(()=>resolveBrowserPolicy(config,'unknown'),/not authorized/);
   const direct=createActorSession(transport(),config,'shii');
   await assert.rejects(()=>direct.run({goal:'read',policy:{click:true},allowedOrigins:['https://example.com']}),/origin is not authorized/);
@@ -224,6 +224,71 @@ async function testActorBrowserPolicy() {
     const out=await handleJevTool('jev_browser_run',{tab_id:'9',goal:'read',max_steps:1},callTool,config,{JEV_BROWSER_ACTOR:'shii'});
     assert.equal(out.status,'needs_verification');
   } finally { globalThis.fetch=oldFetch; if(old===undefined)delete process.env.TYPESAFE_API_KEY;else process.env.TYPESAFE_API_KEY=old; }
+}
+
+// The page moves between the two transport calls: text of a refused page must never travel under an allowed URL.
+async function testReadsOneDocument() {
+  const pages={open:['https://x.com/home','公開の投稿'],dm:['https://x.com/messages','秘密の相談']};
+  const ax=text=>JSON.stringify({nodes:[{role:{value:'button'},name:{value:text},backendDOMNodeId:1}]});
+  const read=async(script)=>{
+    let at='open', step=0;
+    const tab=createClaudeCodeTab({tabId:'1',callTool:async name=>{
+      at=script[step++] ?? script.at(-1);
+      return name==='codex_get_url' ? pages[at][0] : ax(pages[at][1]);
+    }});
+    return tab.getAXState();
+  };
+  const settled=await read(['open','dm','dm','dm','dm','dm']);
+  assert.match(settled,/URL: "https:\/\/x\.com\/messages"[^]*秘密の相談/,'the text comes with its own URL, which the policy refuses');
+  const back=await read(['dm','dm','open','open','open','open']);
+  assert.ok(back.includes('x.com/home') && back.includes('公開の投稿') && !back.includes('秘密の相談'));
+  let flips=0;
+  await assert.rejects(()=>createClaudeCodeTab({tabId:'1',callTool:async name=>name==='codex_get_url' ? pages[flips++%2?'dm':'open'][0] : ax('秘密の相談')}).getAXState(),/kept changing/);
+}
+
+async function testDenylistOriginPolicy() {
+  const config={browser:{actors:{shii:{allowedOrigins:['*'],maxSteps:2},listed:{allowedOrigins:['https://x.com','https://mail.google.com'],maxSteps:2}},deniedUrlPrefixes:['https://blocked.example/private']}};
+  const policy=resolveBrowserPolicy(config,'shii');
+  for (const url of ['https://game.example/play','http://127.0.0.1:5189/','https://x.com/home']) assert.equal(urlRefusal(url,policy),null,url);
+  for (const url of ['https://mail.google.com/mail/u/0','https://MAIL.google.com:443/','https://user@mail.google.com/','https://x.com/messages/1','https://my-bank.example/','https://www.jibunbank.co.jp/','https://secure.chase.com/','https://shop.example/account/','https://shop.example/ja/account','https://blocked.example/private','https://blocked.example/private/a','https://blocked.example//private']) assert.equal(urlRefusal(url,policy),'denied',url);
+  // Another spelling of a refused page is the same page.
+  for (const url of ['https://x.com/%6dessages','https://x.com/%6Dessages/1','https://x.com/a%2f..%2fmessages','https://x.com/Messages','http://x.com/messages','http://mail.google.com/','https://www.x.com/messages','https://mobile.twitter.com/messages','https://m.twitter.com/messages','https://example.com/%61ccount/','https://gmail.com/','https://www.gmail.com/','https://outlook.office365.com/mail/','http://www.blocked.example/%70rivate',
+    'https://mail.google.com:8443/','https://x.com:8443/messages','https://shop.example:8443/account','https://shop.example/zh-Hant/account','https://shop.example/zh-Hant-TW/account','https://shop.example/es-419/settings/','https://shop.example/en_US/billing','https://shop.example/fil/account','https://shop.example/account;jsessionid=1','https://x.com/messages;foo','https://blocked.example/private;v=1',
+    'https://x.com/i/chat','https://x.com/i/chat/123-456','https://mobile.twitter.com/i/chat','https://myaccount.google.com/security','https://shop.example/settings/security','https://shop.example/account/security']) assert.equal(urlRefusal(url,policy),'denied',url);
+  // A name that only looks alike is a different page. These must stay open.
+  for (const url of ['https://blocked.example/privateers','https://blocked.example/Private','https://blocked.example/','https://x.com/messagesXYZ','https://x.com/%zz','https://game.example/100%','https://x.com/%256dessages','https://riverbank.example/','https://chase-the-flag.example/','https://purchase.example/','https://likewise.com/','https://news.example/world/security/','https://github.com/o/r/security','https://game.example/play/settings/','https://game.example/accounting','https://onedrive.live.com/',
+    'https://blocked.example:8443/private','https://x.com:8443/home','https://game.example/my-game/settings/','https://game.example/fps/settings/','https://game.example/rpg/account','https://game.example/top-100/settings/','https://game.example/go-kart/settings/','https://news.example/zh-Hant/world/security/','https://game.example/account-guide',
+    'https://finance.example/','https://finance.yahoo.co.jp/quote/7974.T','https://company.example/security','https://company.example/ja/security/','https://x.com/i/chatter','https://x.com/i/trending/1',
+    'http://blocked.example:443/private','https://blocked.example:80/private']) assert.equal(urlRefusal(url,policy),null,url);
+  // A host's own refused addresses can be asked for without the shared floor.
+  assert.equal(isConfiguredDenied('https://x.com/settings/profile',policy.deniedUrlPrefixes),false);
+  assert.equal(isConfiguredDenied('https://mobile.x.com/settings/profile',['https://x.com/settings']),true);
+  for (const url of ['file:///etc/passwd','about:blank','not a url']) assert.equal(urlRefusal(url,policy),'not_listed',url);
+  // Listing an origin neither opens others nor lifts the shared floor.
+  const listed=resolveBrowserPolicy(config,'listed');
+  assert.equal(urlRefusal('https://game.example/',listed),'not_listed');
+  assert.equal(urlRefusal('https://mail.google.com/',listed),'denied');
+  for (const bad of [['mail.google.com'],['https://'],[1],'https://a.example/']) assert.throws(()=>resolveBrowserPolicy({browser:{...config.browser,deniedUrlPrefixes:bad}},'shii'),/denied URLs/);
+
+  const calls=[]; let current='https://game.example/play';
+  const callTool=async(name,args)=>{
+    calls.push([name,args]);
+    if(name==='codex_user_tabs') return {content:[{type:'text',text:JSON.stringify([{id:'1',url:'https://game.example/play'},{id:'2',url:'https://mail.google.com/'},{id:'3',url:'chrome://settings'}])}]};
+    if(name==='codex_get_url') return {content:[{type:'text',text:current}]};
+    return {content:[{type:'text',text:'ok'}]};
+  };
+  const env={JEV_BROWSER_ACTOR:'shii'};
+  assert.deepEqual((await handleJevTool('jev_user_tabs',{},callTool,config,env)).map(tab=>tab.id),['1']);
+  await handleJevTool('jev_claim_tab',{tab_id:'1'},callTool,config,env);
+  current='https://mail.google.com/mail/u/0';
+  await assert.rejects(()=>handleJevTool('jev_claim_tab',{tab_id:'2'},callTool,config,env),/not authorized/);
+  const before=calls.length;
+  await assert.rejects(()=>handleJevTool('jev_browser_run',{tab_id:'1',goal:'go',controls:[{op:'navigate',url:'https://mail.google.com/'}]},callTool,config,env),/denied by host/);
+  assert.equal(calls.length,before,'a denied navigation never reaches the browser');
+  for (const where of ['https://mail.google.com/mail','https://shop.example/billing']) await assert.rejects(()=>run(transport([state(where)]),{goal:'read',policy:{click:true},provider:'typesafe',...policy}),/denied URL/);
+
+  const launchEnv={...env,XI_ID_BROWSER_CHROME:'chrome.exe',XI_ID_BROWSER_PROFILE:'P'};
+  await assert.rejects(()=>handleJevTool('jev_browser_open',{},callTool,config,launchEnv),/url must be/,'"*" alone has no home page to guess');
 }
 
 async function testDynamicPageScroll() {
@@ -275,6 +340,6 @@ async function testClaudePipeRecovery() {
   assert.deepEqual(browserBridgeArgs('bridge.exe',()=>({status:0,stdout:'not json'})),['--mode','mcp','--profile','basic']);
 }
 
-for (const [name, fn] of [['shared loop',testSharedLoop],['stale state',testStaleState],['dynamic page scroll',testDynamicPageScroll],['page scroll contract',testPageScrollContract],['large snapshot',testLargeSnapshotCompaction],['bounds',testBounds],['credentials',testCredentials],['claude boundary',testClaudeBoundary],['navigation control',testNavigationControl],['localized consequential discovery',testLocalizedConsequentialDiscovery],['authentication and messaging controls',testAuthenticationAndMessagingControls],['claude request timeout',testClaudeRequestTimeout],['host browser policy',testHostBrowserPolicy],['actor browser policy',testActorBrowserPolicy],['claude finalizes run',testClaudeFinalizesRun],['windows profile paths',testWindowsProfilePaths],['claude pipe recovery',testClaudePipeRecovery]]) {
+for (const [name, fn] of [['denylist origin policy',testDenylistOriginPolicy],['one document per read',testReadsOneDocument],['shared loop',testSharedLoop],['stale state',testStaleState],['dynamic page scroll',testDynamicPageScroll],['page scroll contract',testPageScrollContract],['large snapshot',testLargeSnapshotCompaction],['bounds',testBounds],['credentials',testCredentials],['claude boundary',testClaudeBoundary],['navigation control',testNavigationControl],['localized consequential discovery',testLocalizedConsequentialDiscovery],['authentication and messaging controls',testAuthenticationAndMessagingControls],['claude request timeout',testClaudeRequestTimeout],['host browser policy',testHostBrowserPolicy],['actor browser policy',testActorBrowserPolicy],['claude finalizes run',testClaudeFinalizesRun],['windows profile paths',testWindowsProfilePaths],['claude pipe recovery',testClaudePipeRecovery]]) {
   await fn(); console.log(`PASS ${name}`);
 }

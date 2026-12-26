@@ -9,11 +9,17 @@ export async function loadConfig() {
 function validateOrigins(origins) {
   if (!Array.isArray(origins) || !origins.length) throw new Error('Invalid configured browser origins');
   return origins.map(value => {
+    if (value === '*') return value;
     if (typeof value !== 'string') throw new Error('Invalid configured browser origin');
     const url = new URL(value);
     if (url.origin !== value || !['https:','http:'].includes(url.protocol)) throw new Error('Invalid configured browser origin');
     return value;
   });
+}
+
+function validateDeniedUrlPrefixes(prefixes=[]) {
+  if (!Array.isArray(prefixes) || prefixes.some(value=>typeof value !== 'string' || !/^https?:\/\//.test(value) || !URL.canParse(value))) throw new Error('Invalid configured denied URLs');
+  return prefixes;
 }
 
 export function resolveBrowserPolicy(config,actor) {
@@ -25,12 +31,12 @@ export function resolveBrowserPolicy(config,actor) {
     if (!policy || typeof policy !== 'object' || Array.isArray(policy)) throw new Error('Browser actor is not authorized');
     const maxSteps = policy.maxSteps;
     if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 30) throw new Error('Invalid configured browser maxSteps');
-    return { allowedOrigins:validateOrigins(policy.allowedOrigins), maxSteps };
+    return { allowedOrigins:validateOrigins(policy.allowedOrigins), deniedUrlPrefixes:validateDeniedUrlPrefixes(config.browser.deniedUrlPrefixes), maxSteps };
   }
   const allowed = config?.browser?.allowedActors;
   if (!Array.isArray(allowed) || !allowed.length || allowed.some(value=>typeof value !== 'string' || !value)) throw new Error('Missing configured browser actors');
   if (!allowed.includes(actor)) throw new Error('Browser actor is not authorized');
-  return { allowedOrigins:validateOrigins(config?.browser?.allowedOrigins), maxSteps:undefined };
+  return { allowedOrigins:validateOrigins(config?.browser?.allowedOrigins), deniedUrlPrefixes:validateDeniedUrlPrefixes(config?.browser?.deniedUrlPrefixes), maxSteps:undefined };
 }
 
 const providers = {
@@ -91,11 +97,83 @@ function matchesPattern(name, pattern) {
   return typeof pattern === 'string' && matchesName(name,pattern);
 }
 
-function checkState(snapshot, allowedOrigins) {
+// Shared floor for every actor: allowedOrigins, including "*", never lifts it (galaxias ADR 0049).
+// Only places whose content is private just by looking. Everything else stays open.
+export const DEFAULT_DENIED_URL_PREFIXES = Object.freeze([
+  'https://mail.google.com/', 'https://gmail.com/', 'https://mail.yahoo.com/',
+  'https://outlook.live.com/mail/', 'https://outlook.office.com/mail/', 'https://outlook.office365.com/mail/',
+  'https://drive.google.com/', 'https://docs.google.com/',
+  'https://x.com/messages', 'https://twitter.com/messages', 'https://x.com/i/chat', 'https://twitter.com/i/chat',
+  'https://myaccount.google.com/security', 'https://account.microsoft.com/security'
+]);
+
+// Whole words of a host name, so "riverbank" or "purchase" is not mistaken for a bank.
+// "finance" is mostly news and prices, and "/security" is mostly a company's public page, so neither is a rule by itself.
+const FINANCIAL_HOST_WORD = /^(?:bank|banking|citibank|jibunbank|sevenbank|resonabank|japanpostbank|sonybank|aeonbank|paypal|venmo|stripe|wallet|payments?|revolut|americanexpress|amex)$/;
+const FINANCIAL_DOMAIN = /(?:^|\.)(?:cash\.app|wise\.com|chase\.com|chase\.co\.uk)$/;
+// Account pages sit at the start of a path, at most behind a language (ja, en-US, zh-Hant, zh-Hant-TW, es-419).
+// Only real script and region shapes count: "/news/security/" is an article and "/my-game/settings/" is a game.
+const PRIVATE_PATH = /^\/(?:(?:[a-z]{2}|fil)(?:[-_](?:hans|hant|latn|cyrl))?(?:[-_](?:[a-z]{2}|\d{3}))?\/)?(?:account|settings|billing|payments|wallet)(?:[/;]|$)/i;
+
+// One spelling per page: http/https, www/mobile aliases, percent-encoded ASCII and doubled slashes
+// reach the same page, so they get the same answer. A malformed escape stays as written: servers do not decode it either.
+function canonicalUrl(value) {
+  const url=new URL(value);
+  url.pathname=url.pathname.replace(/%([0-7][0-9a-f])/gi,(escape,hex)=>{
+    const char=String.fromCharCode(parseInt(hex,16));
+    return /[!-~]/.test(char) && !'%?#\\'.includes(char) ? char : escape;
+  }).replace(/\/{2,}/g,'/');
+  return {hostname:url.hostname.replace(/\.$/,''),site:url.hostname.replace(/\.$/,'').replace(/^(?:www|mobile|m)\./,''),port:url.port,path:url.pathname,search:url.search};
+}
+
+// A prefix covers its own page and what is below it, never a longer name: "/private" is not "/privateers".
+// The shared floor names whole services, so there any port and letter case is the same place. A host's own
+// prefixes keep both exact: one machine can serve a private page and a game on different ports.
+function underPrefix(target,prefix,{shared=false}={}) {
+  if (target.site !== prefix.site || (!shared && target.port !== prefix.port)) return false;
+  const fold=value=>shared ? value.toLowerCase() : value;
+  const path=fold(target.path), base=fold(prefix.path).replace(/\/$/,'');
+  if (prefix.search) return path.replace(/\/$/,'') === base && target.search.startsWith(prefix.search);
+  return path === base || path.startsWith(`${base}/`) || (base !== '' && path.startsWith(`${base};`));
+}
+
+// Only the prefixes a host configured, without the shared floor. For a caller that opens one page of the floor
+// (a resident editing its own profile) and must still respect what its host closed on purpose.
+export function isConfiguredDenied(value,deniedUrlPrefixes=[]) {
+  const target=canonicalUrl(value);
+  return deniedUrlPrefixes.some(prefix=>underPrefix(target,canonicalUrl(prefix)));
+}
+
+export function isDeniedUrl(value,deniedUrlPrefixes=[]) {
+  let protocol;
+  try { ({protocol}=new URL(value)); } catch { return true; }
+  if (!['http:','https:'].includes(protocol)) return true;
+  const target=canonicalUrl(value);
+  if (FINANCIAL_DOMAIN.test(target.hostname) || target.hostname.split(/[.-]/).some(word=>FINANCIAL_HOST_WORD.test(word))) return true;
+  if (DEFAULT_DENIED_URL_PREFIXES.some(prefix=>underPrefix(target,canonicalUrl(prefix),{shared:true}))) return true;
+  if (isConfiguredDenied(value,deniedUrlPrefixes)) return true;
+  return PRIVATE_PATH.test(target.path);
+}
+
+function isAllowedOrigin(value,allowedOrigins) {
+  let url;
+  try { url=new URL(value); } catch { return false; }
+  return ['http:','https:'].includes(url.protocol) && (allowedOrigins.includes('*') || allowedOrigins.includes(url.origin));
+}
+
+// null means open. The reason lets the caller tell the agent which rule stopped it.
+export function urlRefusal(value,{allowedOrigins,deniedUrlPrefixes=[]}) {
+  if (!isAllowedOrigin(value,allowedOrigins)) return 'not_listed';
+  return isDeniedUrl(value,deniedUrlPrefixes) ? 'denied' : null;
+}
+
+export function isAuthorizedUrl(value,policy) { return urlRefusal(value,policy) === null; }
+
+function checkState(snapshot,allowedOrigins,deniedUrlPrefixes) {
   const url = stateUrl(snapshot);
-  let origin;
-  try { origin = new URL(url).origin; } catch { throw new Error('Cannot verify browser origin'); }
-  if (!allowedOrigins.includes(origin)) throw new Error('Browser left authorized origins');
+  if (!URL.canParse(url)) throw new Error('Cannot verify browser origin');
+  if (!isAllowedOrigin(url,allowedOrigins)) throw new Error('Browser left authorized origins');
+  if (isDeniedUrl(url,deniedUrlPrefixes)) throw new Error('Browser entered a denied URL');
   if (snapshot.length > 24000) throw new Error('Snapshot compaction failed');
 }
 
@@ -119,11 +197,11 @@ function validateControl(control) {
   return control.op === 'reload';
 }
 
-export function assertNavigationOrigins(controls,allowedOrigins) {
+export function assertNavigationOrigins(controls,allowedOrigins,deniedUrlPrefixes) {
   for (const control of controls) if (control.op === 'navigate') {
-    let origin;
-    try { origin=new URL(control.url).origin; } catch { throw new Error('Invalid navigation URL'); }
-    if (!allowedOrigins.includes(origin)) throw new Error('Browser navigation origin is not authorized by host');
+    if (!URL.canParse(control.url)) throw new Error('Invalid navigation URL');
+    if (!isAllowedOrigin(control.url,allowedOrigins)) throw new Error('Browser navigation origin is not authorized by host');
+    if (isDeniedUrl(control.url,deniedUrlPrefixes)) throw new Error('Browser navigation URL is denied by host');
   }
 }
 
@@ -247,16 +325,16 @@ function result(status,history,state,startedAt,details={}) {
 }
 
 // This accepts only an already-authorized cua_repl tab, never opens a browser.
-export async function run(tab,{goal,controls=[],policy,envFile,provider,model,allowedOrigins,maxSteps=10,minConfidence=0.55,maxMs=45000,decisionTimeoutMs=20000,maxDecisionRetries=1,waitPollMs=750},prior=[]) {
+export async function run(tab,{goal,controls=[],policy,envFile,provider,model,allowedOrigins,deniedUrlPrefixes=[],maxSteps=10,minConfidence=0.55,maxMs=45000,decisionTimeoutMs=20000,maxDecisionRetries=1,waitPollMs=750},prior=[]) {
   if (typeof goal !== 'string' || !goal || !Array.isArray(controls) || (!controls.length && !policy) || controls.some(control => !validateControl(control)) || !Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 30 || !Number.isFinite(maxMs) || maxMs < 1 || maxMs > 45000 || !Number.isFinite(decisionTimeoutMs) || decisionTimeoutMs < 1000 || decisionTimeoutMs > 30000 || !Number.isInteger(maxDecisionRetries) || maxDecisionRetries < 0 || maxDecisionRetries > 2 || !Number.isFinite(minConfidence) || minConfidence < 0.55 || minConfidence > 1 || !Number.isFinite(waitPollMs) || waitPollMs < 100 || waitPollMs > 5000 || !Array.isArray(allowedOrigins) || !allowedOrigins.length) throw new Error('Invalid task contract');
-  assertNavigationOrigins(controls,allowedOrigins);
+  assertNavigationOrigins(controls,allowedOrigins,deniedUrlPrefixes);
   const history = [...prior];
   const startedAt = performance.now();
   let waits = 0;
   let decisionRetries = 0;
   let state = await readState(tab,goal);
   for (let step=0;step<maxSteps;step++) {
-    checkState(state,allowedOrigins);
+    checkState(state,allowedOrigins,deniedUrlPrefixes);
     if (performance.now()-startedAt > maxMs) return result('budget',history,state,startedAt);
     const actions = [...availableActions(state,controls),...discoverActions(state,policy)].filter((action,index,all) => {
       const key = `${action.op}:${action.index ?? ''}:${action.direction ?? ''}:${action.amount ?? ''}:${action.key ?? ''}:${action.url ?? ''}:${String(action.target ?? '')}`;
@@ -273,7 +351,7 @@ export async function run(tab,{goal,controls=[],policy,envFile,provider,model,al
       if (canRetry) {
         decisionRetries += 1;
         state = await readState(tab,goal);
-        checkState(state,allowedOrigins);
+        checkState(state,allowedOrigins,deniedUrlPrefixes);
         step -= 1;
         continue;
       }
@@ -282,7 +360,7 @@ export async function run(tab,{goal,controls=[],policy,envFile,provider,model,al
     decisionRetries = 0;
     const record = {provider:decision.provider,choice:decision.choice,confidence:decision.confidence,model:decision.model,apiMs:decision.apiMs,action:decision.action?.description ?? decision.choice};
     const fresh = await readState(tab,goal);
-    checkState(fresh,allowedOrigins);
+    checkState(fresh,allowedOrigins,deniedUrlPrefixes);
     if (performance.now()-startedAt >= maxMs) return result('budget',history,fresh,startedAt);
     if (!safeToExecuteAfterRefresh(state,fresh,decision.action)) { history.push({...record,executed:false,reason:'stale_state'}); state=fresh; continue; }
     if (decision.confidence < minConfidence) return result('low_confidence',[...history,record],state,startedAt);
@@ -306,7 +384,7 @@ export async function run(tab,{goal,controls=[],policy,envFile,provider,model,al
     }
     history.push({...record,executed:true});
     const next = await readState(tab,goal);
-    checkState(next,allowedOrigins);
+    checkState(next,allowedOrigins,deniedUrlPrefixes);
     if (next === state) {
       if (decision.action.op === 'scroll') history[history.length-1].effectNeedsVisualVerification = true;
       else history[history.length-1].noEffect = true;
@@ -339,26 +417,26 @@ export function createSession(tab,defaults={}) {
 
 export function createActorSession(tab,config,actor,defaults={}) {
   const actorPolicy=resolveBrowserPolicy(config,actor);
-  const session=createSession(tab,{...config,...defaults,allowedOrigins:actorPolicy.allowedOrigins,maxSteps:actorPolicy.maxSteps ?? 10});
+  const session=createSession(tab,{...config,...defaults,allowedOrigins:actorPolicy.allowedOrigins,deniedUrlPrefixes:actorPolicy.deniedUrlPrefixes,maxSteps:actorPolicy.maxSteps ?? 10});
   return {
     ...session,
     async run(task) {
       const allowedOrigins=task.allowedOrigins ?? actorPolicy.allowedOrigins;
-      if (!Array.isArray(allowedOrigins) || !allowedOrigins.length || allowedOrigins.some(origin=>!actorPolicy.allowedOrigins.includes(origin))) throw new Error('Browser origin is not authorized by host');
+      if (!Array.isArray(allowedOrigins) || !allowedOrigins.length || (!actorPolicy.allowedOrigins.includes('*') && allowedOrigins.some(origin=>!actorPolicy.allowedOrigins.includes(origin)))) throw new Error('Browser origin is not authorized by host');
       const maxSteps=task.maxSteps ?? actorPolicy.maxSteps ?? 10;
       if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > (actorPolicy.maxSteps ?? 30)) throw new Error('Browser maxSteps is not authorized by host');
-      return session.run({...task,allowedOrigins,maxSteps});
+      return session.run({...task,allowedOrigins,deniedUrlPrefixes:actorPolicy.deniedUrlPrefixes,maxSteps});
     }
   };
 }
 
-export async function waitForState(tab,{allowedOrigins,includes=[],excludes=[],timeoutMs=45000,pollMs=1000}) {
+export async function waitForState(tab,{allowedOrigins,deniedUrlPrefixes=[],includes=[],excludes=[],timeoutMs=45000,pollMs=1000}) {
   if (!Array.isArray(allowedOrigins) || !allowedOrigins.length || !Array.isArray(includes) || !Array.isArray(excludes) || !Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000 || !Number.isFinite(pollMs) || pollMs < 100 || pollMs > 5000) throw new Error('Invalid wait contract');
   const startedAt = performance.now();
   let state = '';
   while (performance.now()-startedAt < timeoutMs) {
     state = compactState(await tab.getAXState({emit:false,disableDiffing:true}),[...includes,...excludes].join(' '));
-    checkState(state,allowedOrigins);
+    checkState(state,allowedOrigins,deniedUrlPrefixes);
     if (includes.every(value => state.includes(value)) && excludes.every(value => !state.includes(value))) return {status:'matched',state,elapsedMs:Math.round(performance.now()-startedAt)};
     const remaining = timeoutMs-(performance.now()-startedAt);
     if (remaining > 0) await new Promise(resolve => setTimeout(resolve,Math.min(pollMs,remaining)));

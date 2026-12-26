@@ -120,9 +120,25 @@ accepted during migration. Do not run two agent tasks against the same browser
 at once. A resident runner may additionally impose a per-beat spend budget;
 that budget is separate from this shared capability policy.
 
+`allowedOrigins: ["*"]` opens every HTTP(S) origin, so new sites need no config
+edit. A shared floor of refused URLs (mail, documents, direct messages, payment
+and account pages) still applies to every actor, whether the origin is listed or
+covered by `*`. Add more refused addresses with `browser.deniedUrlPrefixes`:
+
+```json
+{ "browser": { "deniedUrlPrefixes": ["https://example.com/private"], "actors": { "shii": { "allowedOrigins": ["*"], "maxSteps": 30 } } } }
+```
+
+A refused prefix covers that page and everything below it (`/private`, `/private/a`), not a
+longer name (`/privateers`). `http`, `www.`, `mobile.` and percent-encoded spellings of the
+same page get the same answer. The shared floor applies on every port; your own prefixes apply
+only on the port they name. Account pages (`/account`, `/settings`, `/billing`, ...) are
+refused only at the start of a path, optionally behind a language (`/zh-Hant/account`), and
+financial hosts only by whole words, so `riverbank.example` and `/news/world/security/` stay open.
+
 Within `jev_browser_run`, a supplied `{ "op": "navigate", "url": "https://x.com/..." }`
-control can open a URL only when its origin is in that actor's `allowedOrigins`.
-Other origins are rejected before the browser receives the navigation request.
+control can open a URL only when that actor's `allowedOrigins` covers its origin
+and the refused list does not. Other URLs are rejected before the browser receives the navigation request.
 This does not expose text entry or consequential actions.
 
 The runtime prefers the provider credential from its process environment. A

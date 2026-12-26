@@ -36,11 +36,21 @@ export function createClaudeCodeTab({tabId,callTool}) {
   });
   return Object.freeze({
     async getAXState() {
-      const [url,raw] = await Promise.all([call('codex_get_url'),call('codex_dom_snapshot')]);
+      // The transport has no call that returns both, so a page that moves in between is read again.
+      // Otherwise one page's text could be judged by another page's URL. Limit: the transport names no document,
+      // so a page that leaves and returns to the same URL within one reading is not noticed here. The dedicated
+      // browser (playwright-adapter.mjs) does notice it.
+      let url, raw;
+      for (let attempt=0;;attempt++) {
+        url = (await call('codex_get_url')).trim();
+        raw = await call('codex_dom_snapshot');
+        if ((await call('codex_get_url')).trim().split('#')[0] === url.split('#')[0]) break;
+        if (attempt === 2) throw new Error('Browser page kept changing; observe again');
+      }
       const nodes = parseAxTree(raw);
       nodeIds = nodes.map(node => String(node.backendId));
       const lines = nodes.map((node,index) => `${index} ${node.role} Description: ${node.name}`);
-      return `Browser tab: Browser bridge URL: "${url.trim()}".\n${lines.join('\n')}`;
+      return `Browser tab: Browser bridge URL: "${url}".\n${lines.join('\n')}`;
     },
     async click(index) {
       const nodeId = nodeIds[index];

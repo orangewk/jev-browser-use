@@ -34,6 +34,41 @@ try {
   await tab.click(Number(line.split(' ')[0]));assert.equal(await page.getByRole('button',{name:'下でも押せた',exact:true}).count(),1);
   const png=await tab.getScreenshot();assert.deepEqual([...png.subarray(0,8)],[137,80,78,71,13,10,26,10]);
   await assert.rejects(()=>tab.navigate('https://example.com/'),/not authorized/);
+  const openTab=await createPlaywrightTab(page,{allowedOrigins:['*'],deniedUrlPrefixes:[`${origin}/denied`]});
+  await openTab.navigate(`${origin}/anywhere`);assert.ok((await openTab.getAXState()).includes('/anywhere'));
+  for(const url of [`${origin}/denied`,'https://mail.google.com/']) await assert.rejects(()=>openTab.navigate(url),/not authorized/);
+  await openTab.close();
+  // A page that moves while it is being read never lends its text to another URL.
+  const reader=await createPlaywrightXBrowser(page,{identity:'reader'});
+  const mayRead=url=>{if(url.includes('/denied')) throw new Error('refused');};
+  const text=()=>page.evaluate(()=>location.pathname);
+  await page.goto(`${origin}/start`);
+  await assert.rejects(()=>reader.observe(mayRead,async()=>{await page.goto(`${origin}/denied`);return text();}),/refused/);
+  await page.goto(`${origin}/start`);
+  let reads=0;
+  const back=await reader.observe(mayRead,async()=>{
+    if(reads++) return text();
+    await page.goto(`${origin}/denied`);const seen=await text();await page.goto(`${origin}/start`);return seen;
+  });
+  assert.deepEqual([back.value,reads],['/start',2],'away and back is noticed and read again');
+  await assert.rejects(()=>reader.observe(mayRead,async()=>{await page.evaluate(()=>history.pushState(null,'','/denied'));return text();}),/refused/);
+  await page.goto(`${origin}/start`);
+  const moved=await reader.observe(mayRead,async()=>{await page.evaluate(()=>history.pushState(null,'','/start#level-2'));return text();});
+  assert.ok(moved.url.endsWith('/start#level-2'),'a game that rewrites its own address stays readable');
+  // One document that shows a refused place for a moment and returns: that reading is thrown away.
+  await page.goto(`${origin}/start`);
+  let turns=0;
+  const show=path=>page.evaluate(to=>history.pushState(null,'',to),path);
+  const returned=await reader.observe(mayRead,async()=>{
+    if(turns++) return text();
+    await show('/denied');const seen=await text();await show('/start');return seen;
+  });
+  assert.deepEqual([returned.value,turns],['/start',2],'open, refused, open inside one document is read again');
+  turns=0;
+  const strolled=await reader.observe(mayRead,async()=>{turns++;await show('/next');await show('/start');return text();});
+  assert.deepEqual([strolled.value,turns],['/start',1],'moving between open places is not a reason to stop');
+  await assert.rejects(()=>reader.observe(mayRead,async()=>{await show('/denied');await show('/start');return text();}),/kept changing/);
+  await reader.close();
   await context.addCookies([{name:'synthetic',value:'test-session',url:origin,expires:Math.floor(Date.now()/1000)+3600}]);
   await tab.close();await context.close();context=null;
   context=await chromium.launchPersistentContext(join(root,'profile'),{headless:true,channel:'chromium',chromiumSandbox:true,env:{...process.env,DISPLAY:'',WAYLAND_DISPLAY:''}});
