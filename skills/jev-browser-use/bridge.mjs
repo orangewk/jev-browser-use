@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { BlockList, isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -155,15 +156,42 @@ export function isDeniedUrl(value,deniedUrlPrefixes=[]) {
   return PRIVATE_PATH.test(target.path);
 }
 
-function isAllowedOrigin(value,allowedOrigins) {
+// Addresses of this machine and its home network. "*" means the public web, so these open only by name in allowedOrigins.
+const HOME_NETWORKS = new BlockList();
+for (const [network,prefix] of [['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],['169.254.0.0',16],['172.16.0.0',12],['192.168.0.0',16],['224.0.0.0',3]]) HOME_NETWORKS.addSubnet(network,prefix,'ipv4');
+for (const [network,prefix] of [['::',127],['fc00::',7],['fe80::',10],['ff00::',8]]) HOME_NETWORKS.addSubnet(network,prefix,'ipv6');
+const HOME_NAME = /(?:^|\.)(?:localhost|local|localdomain|lan|home|internal|intranet|setup|home\.arpa|ts\.net)$/;
+
+export function isHomeAddress(address) {
+  const ip=address.replace(/%.*$/,''), family=isIP(ip); // a resolver may add a zone: fe80::1%eth0
+  return family !== 0 && HOME_NETWORKS.check(ip,family === 6 ? 'ipv6' : 'ipv4');
+}
+
+// Judged by the address as written. A host that can wait for DNS should also check what a public name resolves to, with isHomeAddress.
+function isHomeNetwork(url) {
+  const host=url.hostname.replace(/^\[|\]$/g,'').replace(/\.+$/,'');
+  if (isIP(host)) return isHomeAddress(host);
+  return !host.includes('.') || HOME_NAME.test(host);
+}
+
+export function isAllowedOrigin(value,allowedOrigins) {
   let url;
   try { url=new URL(value); } catch { return false; }
-  return ['http:','https:'].includes(url.protocol) && (allowedOrigins.includes('*') || allowedOrigins.includes(url.origin));
+  if (!['http:','https:'].includes(url.protocol)) return false;
+  return allowedOrigins.includes(url.origin) || (allowedOrigins.includes('*') && !isHomeNetwork(url));
+}
+
+// A caller may narrow its host's origins, never widen them: under "*", a home address still has to be one the host named.
+export function canNarrowTo(requested,allowedOrigins) {
+  return Array.isArray(requested) && requested.length > 0 && requested.every(origin=>typeof origin === 'string' && (allowedOrigins.includes(origin) || (isAllowedOrigin(origin,allowedOrigins) && new URL(origin).origin === origin)));
 }
 
 // null means open. The reason lets the caller tell the agent which rule stopped it.
 export function urlRefusal(value,{allowedOrigins,deniedUrlPrefixes=[]}) {
-  if (!isAllowedOrigin(value,allowedOrigins)) return 'not_listed';
+  if (!isAllowedOrigin(value,allowedOrigins)) {
+    // Under "*" the only http(s) addresses left out are the home network's, and those are refused in embedded frames too.
+    return allowedOrigins.includes('*') && /^https?:/i.test(value) && URL.canParse(value) ? 'denied' : 'not_listed';
+  }
   return isDeniedUrl(value,deniedUrlPrefixes) ? 'denied' : null;
 }
 
@@ -422,7 +450,7 @@ export function createActorSession(tab,config,actor,defaults={}) {
     ...session,
     async run(task) {
       const allowedOrigins=task.allowedOrigins ?? actorPolicy.allowedOrigins;
-      if (!Array.isArray(allowedOrigins) || !allowedOrigins.length || (!actorPolicy.allowedOrigins.includes('*') && allowedOrigins.some(origin=>!actorPolicy.allowedOrigins.includes(origin)))) throw new Error('Browser origin is not authorized by host');
+      if (!canNarrowTo(allowedOrigins,actorPolicy.allowedOrigins)) throw new Error('Browser origin is not authorized by host');
       const maxSteps=task.maxSteps ?? actorPolicy.maxSteps ?? 10;
       if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > (actorPolicy.maxSteps ?? 30)) throw new Error('Browser maxSteps is not authorized by host');
       return session.run({...task,allowedOrigins,deniedUrlPrefixes:actorPolicy.deniedUrlPrefixes,maxSteps});
