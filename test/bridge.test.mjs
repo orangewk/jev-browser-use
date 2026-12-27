@@ -317,7 +317,7 @@ async function testHomeNetwork() {
   for (const origins of [['*'],['https://game.example'],['http://127.0.0.1:8766']]) assert.ok(canNarrowTo(origins,policy.allowedOrigins));
   assert.ok(!canNarrowTo(['*'],listed.allowedOrigins));
   for (const origin of ['http://192.168.1.20/','HTTP://192.168.1.20','http://192.168.1.20:80']) assert.ok(!canNarrowTo([origin],listed.allowedOrigins),origin);
-  for (const [address,home] of [['192.168.1.1',true],['::1',true],['::ffff:10.0.0.1',true],['8.8.8.8',false],['2606:4700::1111',false]]) assert.equal(isHomeAddress(address),home,address);
+  for (const [address,home] of [['192.168.1.1',true],['::1',true],['::ffff:10.0.0.1',true],['fe80::1%eth0',true],['not an address',false],['8.8.8.8',false],['2606:4700::1111',false]]) assert.equal(isHomeAddress(address),home,address);
 }
 
 async function testDynamicPageScroll() {

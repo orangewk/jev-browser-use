@@ -162,7 +162,10 @@ for (const [network,prefix] of [['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],[
 for (const [network,prefix] of [['::',127],['fc00::',7],['fe80::',10],['ff00::',8]]) HOME_NETWORKS.addSubnet(network,prefix,'ipv6');
 const HOME_NAME = /(?:^|\.)(?:localhost|local|localdomain|lan|home|internal|intranet|setup|home\.arpa|ts\.net)$/;
 
-export function isHomeAddress(address) { return HOME_NETWORKS.check(address,isIP(address) === 6 ? 'ipv6' : 'ipv4'); }
+export function isHomeAddress(address) {
+  const ip=address.replace(/%.*$/,''), family=isIP(ip); // a resolver may add a zone: fe80::1%eth0
+  return family !== 0 && HOME_NETWORKS.check(ip,family === 6 ? 'ipv6' : 'ipv4');
+}
 
 // Judged by the address as written. A host that can wait for DNS should also check what a public name resolves to, with isHomeAddress.
 function isHomeNetwork(url) {
