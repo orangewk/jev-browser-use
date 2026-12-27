@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { createClaudeCodeSession } from './claude-adapter.mjs';
-import { assertNavigationOrigins, isAuthorizedUrl, loadConfig, resolveBrowserPolicy } from './bridge.mjs';
+import { assertNavigationOrigins, canNarrowTo, isAuthorizedUrl, loadConfig, resolveBrowserPolicy } from './bridge.mjs';
 import { handleXPublicTool, X_TOOL_NAMES, X_TOOL_DEFINITIONS } from './x-public.mjs';
 
 const SAFE_COMMAND = /^[\w .:\\/@-]+(?:\.cmd|\.exe)?$/i;
@@ -183,7 +183,7 @@ function enforceActor(config,env) {
 
 function enforceOrigins(requested,policy) {
   if (requested === undefined) return policy.allowedOrigins;
-  if (!Array.isArray(requested) || !requested.length || requested.some(origin=>typeof origin !== 'string' || (!policy.allowedOrigins.includes('*') && !policy.allowedOrigins.includes(origin)))) throw new Error('Browser origin is not authorized by host');
+  if (!canNarrowTo(requested,policy.allowedOrigins)) throw new Error('Browser origin is not authorized by host');
   return requested;
 }
 

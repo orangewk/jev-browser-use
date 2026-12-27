@@ -120,8 +120,11 @@ accepted during migration. Do not run two agent tasks against the same browser
 at once. A resident runner may additionally impose a per-beat spend budget;
 that budget is separate from this shared capability policy.
 
-`allowedOrigins: ["*"]` opens every HTTP(S) origin, so new sites need no config
-edit. A shared floor of refused URLs (mail, documents, direct messages, payment
+`allowedOrigins: ["*"]` opens every public HTTP(S) origin, so new sites need no config
+edit. This machine and its home network (`localhost`, private and link-local addresses,
+`.local`, `.lan`, `.ts.net` and similar names) stay closed unless their exact origin is
+listed next to it, as in `["*", "http://127.0.0.1:8766"]`. The rule reads the address as
+written: a public name that resolves to a home address is not recognised. A shared floor of refused URLs (mail, documents, direct messages, payment
 and account pages) still applies to every actor, whether the origin is listed or
 covered by `*`. Add more refused addresses with `browser.deniedUrlPrefixes`:
 

@@ -34,7 +34,7 @@ try {
   await tab.click(Number(line.split(' ')[0]));assert.equal(await page.getByRole('button',{name:'下でも押せた',exact:true}).count(),1);
   const png=await tab.getScreenshot();assert.deepEqual([...png.subarray(0,8)],[137,80,78,71,13,10,26,10]);
   await assert.rejects(()=>tab.navigate('https://example.com/'),/not authorized/);
-  const openTab=await createPlaywrightTab(page,{allowedOrigins:['*'],deniedUrlPrefixes:[`${origin}/denied`]});
+  const openTab=await createPlaywrightTab(page,{allowedOrigins:['*',origin],deniedUrlPrefixes:[`${origin}/denied`]});
   await openTab.navigate(`${origin}/anywhere`);assert.ok((await openTab.getAXState()).includes('/anywhere'));
   for(const url of [`${origin}/denied`,'https://mail.google.com/']) await assert.rejects(()=>openTab.navigate(url),/not authorized/);
   await openTab.close();
