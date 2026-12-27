@@ -162,11 +162,12 @@ for (const [network,prefix] of [['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],[
 for (const [network,prefix] of [['::',127],['fc00::',7],['fe80::',10],['ff00::',8]]) HOME_NETWORKS.addSubnet(network,prefix,'ipv6');
 const HOME_NAME = /(?:^|\.)(?:localhost|local|localdomain|lan|home|internal|intranet|setup|home\.arpa|ts\.net)$/;
 
-// Judged by the address as written. A public name that resolves to a home address is not recognised here.
+export function isHomeAddress(address) { return HOME_NETWORKS.check(address,isIP(address) === 6 ? 'ipv6' : 'ipv4'); }
+
+// Judged by the address as written. A host that can wait for DNS should also check what a public name resolves to, with isHomeAddress.
 function isHomeNetwork(url) {
   const host=url.hostname.replace(/^\[|\]$/g,'').replace(/\.+$/,'');
-  const family=isIP(host);
-  if (family) return HOME_NETWORKS.check(host,family === 6 ? 'ipv6' : 'ipv4');
+  if (isIP(host)) return isHomeAddress(host);
   return !host.includes('.') || HOME_NAME.test(host);
 }
 
@@ -179,7 +180,7 @@ export function isAllowedOrigin(value,allowedOrigins) {
 
 // A caller may narrow its host's origins, never widen them: under "*", a home address still has to be one the host named.
 export function canNarrowTo(requested,allowedOrigins) {
-  return Array.isArray(requested) && requested.length > 0 && requested.every(origin=>typeof origin === 'string' && (allowedOrigins.includes(origin) || isAllowedOrigin(origin,allowedOrigins)));
+  return Array.isArray(requested) && requested.length > 0 && requested.every(origin=>typeof origin === 'string' && (allowedOrigins.includes(origin) || (isAllowedOrigin(origin,allowedOrigins) && new URL(origin).origin === origin)));
 }
 
 // null means open. The reason lets the caller tell the agent which rule stopped it.

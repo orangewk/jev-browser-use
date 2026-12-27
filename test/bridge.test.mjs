@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { canNarrowTo, createActorSession, createSession, availableActions, discoverActions, isConfiguredDenied, resolveBrowserPolicy, run, urlRefusal } from '../skills/jev-browser-use/bridge.mjs';
+import { canNarrowTo, createActorSession, createSession, availableActions, discoverActions, isConfiguredDenied, isHomeAddress, resolveBrowserPolicy, run, urlRefusal } from '../skills/jev-browser-use/bridge.mjs';
 import { createClaudeCodeSession, createClaudeCodeTab } from '../skills/jev-browser-use/claude-adapter.mjs';
 import { BrowserMcpClient, browserBridgeArgs, handleJevTool } from '../skills/jev-browser-use/claude-mcp-server.mjs';
 import { chromeCandidates, profileDirectory } from '../skills/jev-browser-use/start-windows-profile.mjs';
@@ -316,6 +316,8 @@ async function testHomeNetwork() {
   await assert.rejects(()=>run(transport([state('http://192.168.1.1/')]),{goal:'read',policy:{click:true},provider:'typesafe',...policy}),/left authorized origins/);
   for (const origins of [['*'],['https://game.example'],['http://127.0.0.1:8766']]) assert.ok(canNarrowTo(origins,policy.allowedOrigins));
   assert.ok(!canNarrowTo(['*'],listed.allowedOrigins));
+  for (const origin of ['http://192.168.1.20/','HTTP://192.168.1.20','http://192.168.1.20:80']) assert.ok(!canNarrowTo([origin],listed.allowedOrigins),origin);
+  for (const [address,home] of [['192.168.1.1',true],['::1',true],['::ffff:10.0.0.1',true],['8.8.8.8',false],['2606:4700::1111',false]]) assert.equal(isHomeAddress(address),home,address);
 }
 
 async function testDynamicPageScroll() {
